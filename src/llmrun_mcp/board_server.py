@@ -226,10 +226,12 @@ def create_board_server(conn: sqlite3.Connection, limiter: board.RateLimiter, ex
 class BoardKeyAuth:
     """Require a board key (`Authorization: Bearer lrb_...`) and put its record on the request."""
 
-    def __init__(self, app: ASGIApp, conn: sqlite3.Connection, limiter: board.RateLimiter):
+    def __init__(self, app: ASGIApp, conn: sqlite3.Connection, limiter: board.RateLimiter, resource_metadata: str = ""):
         self.app = app
         self.conn = conn
         self.limiter = limiter
+        # Points the Claude apps at the OAuth sign-in (see oauth.py).
+        self.challenge = f'Bearer resource_metadata="{resource_metadata}"' if resource_metadata else "Bearer"
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if scope["type"] != "http":
@@ -238,14 +240,20 @@ class BoardKeyAuth:
         headers = dict(scope.get("headers") or [])
         auth = headers.get(b"authorization", b"").decode("latin-1")
         presented = auth[7:].strip() if auth[:7].lower() == "bearer " else ""
-        key = board.authenticate_key(self.conn, presented) if presented else None
+        from . import oauth
+
+        key = None
+        if presented.startswith("lrb_"):
+            key = board.authenticate_key(self.conn, presented)
+        elif presented.startswith("lra_"):
+            key = oauth.authenticate_access(self.conn, presented)
         if not key:
             try:
                 self.limiter.check("*", "bad_key")
                 status = 401
             except BoardError:
                 status = 429
-            resp = JSONResponse({"error": "unauthorized"}, status_code=status, headers={"WWW-Authenticate": "Bearer"})
+            resp = JSONResponse({"error": "unauthorized"}, status_code=status, headers={"WWW-Authenticate": self.challenge})
             await resp(scope, receive, send)
             return
         scope.setdefault("state", {})["board_key"] = key

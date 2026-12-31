@@ -208,7 +208,8 @@ def server(tmp_path):
     import httpx
 
     port, oport = _free_port(), _free_port()
-    env = {"LLMRUN_TOKEN": "main-token-1234567890", "PATH": "/usr/bin:/bin"}
+    env = {"LLMRUN_TOKEN": "main-token-1234567890", "PATH": "/usr/bin:/bin",
+           "LLMRUN_PUBLIC_URL": f"http://127.0.0.1:{port}", "LLMRUN_OWNER_URL": f"http://127.0.0.1:{oport}"}
     proc = subprocess.Popen(
         [sys.executable, "-m", "llmrun_mcp", "serve", "--host", "127.0.0.1", "--port", str(port), "--owner-port",
          str(oport), "--owner-email", "owner@example.com", "--db", str(tmp_path / "t.db")],
@@ -310,7 +311,7 @@ async def test_http_end_to_end(server, tmp_path):
         r = httpx.post(obase + "/pair", data={"code": code, "label": "test"}, headers={**oh, "Origin": f"http://{host}"})
         assert r.status_code == 303
         cookie = r.cookies.get("llmrun_owner") or re.search(r"llmrun_owner=([^;]+)", r.headers["set-cookie"]).group(1)
-        assert "HttpOnly" in r.headers["set-cookie"] and "SameSite=strict" in r.headers["set-cookie"]
+        assert "HttpOnly" in r.headers["set-cookie"] and "SameSite=lax" in r.headers["set-cookie"]
         ch = {**oh, "Cookie": f"llmrun_owner={cookie}"}
         st = httpx.get(obase + "/api/state", headers=ch)
         assert st.status_code == 200 and st.headers["content-security-policy"].startswith("default-src 'none'")
@@ -344,3 +345,166 @@ async def test_http_end_to_end(server, tmp_path):
     assert {"card.create", "card.release", "card.claim", "card.done", "key.revoke"} <= {a["action"] for a in audit}
     assert _cli(tmp_path, "backup", str(tmp_path / "bk")).startswith("backup: ")
     assert list((tmp_path / "bk").glob("llmrun-*.db"))
+
+
+# ------------------------------------------------------------------ Claude app connector (OAuth)
+
+CALLBACK = "https://claude.ai/api/mcp/auth_callback"
+
+
+def _pkce():
+    import base64
+    import hashlib
+    import secrets as s_
+    v = s_.token_urlsafe(48)
+    return v, base64.urlsafe_b64encode(hashlib.sha256(v.encode()).digest()).rstrip(b"=").decode()
+
+
+def _paired(tmp_path, obase):
+    import httpx
+    oh = {"X-ExeDev-Email": "owner@example.com"}
+    code = re.search(r"([A-Z0-9]{5}-[A-Z0-9]{5})", _cli(tmp_path, "owner-pair")).group(1)
+    r = httpx.post(obase + "/pair", data={"code": code}, headers={**oh, "Origin": obase})
+    cookie = re.search(r"llmrun_owner=([^;]+)", r.headers["set-cookie"]).group(1)
+    return {**oh, "Cookie": f"llmrun_owner={cookie}"}
+
+
+def _consent(obase, headers, client_id, challenge, state="st-1"):
+    import httpx
+    q = {"response_type": "code", "client_id": client_id, "redirect_uri": CALLBACK, "code_challenge": challenge,
+         "code_challenge_method": "S256", "state": state, "scope": "board"}
+    r = httpx.get(obase + "/oauth/authorize", params=q, headers=headers)
+    return r, q
+
+
+def _fields(page):
+    return dict(re.findall(r'name="(pending|csrf)" value="([^"]+)"', page))
+
+
+def _approve(obase, headers, f, decision="approve"):
+    import httpx
+    return httpx.post(obase + "/oauth/decide", data={**f, "decision": decision, "agent": "claude", "board": "main"},
+                      headers={**headers, "Origin": obase})
+
+
+def _code(location):
+    from urllib.parse import parse_qs, urlsplit
+    q = parse_qs(urlsplit(location).query)
+    return q.get("code", [None])[0], q
+
+
+def test_claude_connector_oauth(server, tmp_path):
+    import httpx
+
+    base, obase = server
+    hdrs = {"Accept": "application/json, text/event-stream", "Content-Type": "application/json"}
+    init = {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
+        "protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "t", "version": "0"}}}
+
+    # Discovery: a 401 that points at the metadata, as the Claude apps require.
+    r = httpx.post(base + "/board/mcp", json=init, headers=hdrs)
+    assert r.status_code == 401 and "resource_metadata=" in r.headers["www-authenticate"]
+    prm = httpx.get(base + "/.well-known/oauth-protected-resource/board/mcp").json()
+    assert prm["resource"] == base + "/board/mcp" and prm["authorization_servers"] == [base]
+    asm = httpx.get(base + "/.well-known/oauth-authorization-server").json()
+    assert asm["authorization_endpoint"] == obase + "/oauth/authorize"  # on the private owner port
+    assert asm["code_challenge_methods_supported"] == ["S256"]
+
+    # Registration: only Claude's callbacks.
+    assert httpx.post(base + asm["registration_endpoint"][len(base):], json={"redirect_uris": ["https://evil.example/cb"]}).status_code == 400
+    assert httpx.post(base + "/board/oauth/register", json={"redirect_uris": ["http://localhost:4000/callback"]}).status_code == 201
+    client = httpx.post(base + "/board/oauth/register", json={"client_name": "Claude", "redirect_uris": [CALLBACK]}).json()
+    cid = client["client_id"]
+
+    # A stranger: no exe.dev sign-in, the wrong one, or not paired, never sees the approval.
+    verifier, challenge = _pkce()
+    assert _consent(obase, {}, cid, challenge)[0].status_code == 403
+    assert _consent(obase, {"X-ExeDev-Email": "stranger@example.com"}, cid, challenge)[0].status_code == 403
+    unpaired = _consent(obase, {"X-ExeDev-Email": "owner@example.com"}, cid, challenge)[0]
+    assert "Pair this browser" in unpaired.text and 'name="pending"' not in unpaired.text
+    # A made-up code at the token endpoint goes nowhere.
+    bad = httpx.post(base + "/board/oauth/token", data={"grant_type": "authorization_code", "code": "x" * 43,
+                     "client_id": cid, "redirect_uri": CALLBACK, "code_verifier": verifier})
+    assert bad.status_code == 400 and bad.json()["error"] == "invalid_grant"
+
+    dane = _paired(tmp_path, obase)
+    other_browser = _paired(tmp_path, obase)
+    # Bad requests are refused before any approval page: no PKCE, wrong redirect, other server.
+    for change in ({"code_challenge_method": "plain"}, {"redirect_uri": "https://evil.example/cb"},
+                   {"resource": "https://other.example/mcp"}, {"client_id": "lrc_nope"}):
+        r, q = _consent(obase, dane, cid, challenge)
+        assert httpx.get(obase + "/oauth/authorize", params={**q, **change}, headers=dane).status_code == 400
+
+    page, _ = _consent(obase, dane, cid, challenge)
+    assert page.status_code == 200 and "claude.ai" in page.text
+    assert "form-action 'self' https://claude.ai" in page.headers["content-security-policy"]
+    f = _fields(page.text)
+    # Altered approvals: wrong CSRF, a different paired browser, a made-up request id, another origin.
+    assert _approve(obase, dane, {**f, "csrf": "forged"}).status_code == 403
+    assert _approve(obase, other_browser, {**f, "csrf": re.search(r'name="csrf" value="([^"]+)"', _consent(obase, other_browser, cid, challenge)[0].text).group(1)}).status_code == 400
+    assert _approve(obase, dane, {**f, "pending": "made-up"}).status_code == 400
+    assert httpx.post(obase + "/oauth/decide", data={**f, "decision": "approve"}, headers={**dane, "Origin": "https://evil.example"}).status_code == 403
+    ok = _approve(obase, dane, f)
+    assert ok.status_code == 303 and ok.headers["location"].startswith(CALLBACK + "?")
+    code, q = _code(ok.headers["location"])
+    assert q["state"] == ["st-1"] and q["iss"] == [base]
+    assert _approve(obase, dane, f).status_code == 400  # the same approval can't be replayed
+
+    tok = httpx.post(base + "/board/oauth/token", data={"grant_type": "authorization_code", "code": code,
+                     "client_id": cid, "redirect_uri": CALLBACK, "code_verifier": verifier}).json()
+    access, refresh = tok["access_token"], tok["refresh_token"]
+    auth = {**hdrs, "Authorization": f"Bearer {access}"}
+    assert httpx.post(base + "/board/mcp", json=init, headers=auth).status_code == 200
+    assert httpx.post(base + "/mcp", json=init, headers=auth).status_code == 401  # not the sessions server
+    who = httpx.post(base + "/board/mcp", headers=auth, json={"jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                     "params": {"name": "whoami", "arguments": {}}}).json()["result"]["structuredContent"]
+    assert who["agent"] == "claude" and sorted(who["scopes"]) == ["create", "post", "read"]
+    claim = httpx.post(base + "/board/mcp", headers=auth, json={"jsonrpc": "2.0", "id": 3, "method": "tools/call",
+                       "params": {"name": "claim_card", "arguments": {"card_id": 1}}}).json()["result"]
+    assert claim["isError"]
+
+    # It shows on Dane's Keys tab as a connector.
+    st = httpx.get(obase + "/api/state", headers=dane).json()
+    conn_key = next(k for k in st["keys"] if k["client_id"] == cid)
+    assert conn_key["agent"] == "claude" and not conn_key["revoked_at"]
+
+    # Refresh rotates; using the old refresh token again revokes the whole connection.
+    new = httpx.post(base + "/board/oauth/token", data={"grant_type": "refresh_token", "refresh_token": refresh, "client_id": cid}).json()
+    assert new["refresh_token"] != refresh
+    again = httpx.post(base + "/board/oauth/token", data={"grant_type": "refresh_token", "refresh_token": refresh, "client_id": cid})
+    assert again.json()["error"] == "invalid_grant"
+    assert httpx.post(base + "/board/mcp", json=init, headers={**hdrs, "Authorization": f"Bearer {new['access_token']}"}).status_code == 401
+
+    # A code used twice revokes its connection too; a wrong verifier gets nothing.
+    for second_try in ("same", "wrong-verifier"):
+        v2, c2 = _pkce()
+        p2, _ = _consent(obase, dane, cid, c2, state="st-2")
+        code2, _ = _code(_approve(obase, dane, _fields(p2.text)).headers["location"])
+        form = {"grant_type": "authorization_code", "code": code2, "client_id": cid, "redirect_uri": CALLBACK,
+                "code_verifier": v2 if second_try == "same" else _pkce()[0]}
+        first = httpx.post(base + "/board/oauth/token", data=form)
+        if second_try == "same":
+            t2 = first.json()["access_token"]
+            assert httpx.post(base + "/board/oauth/token", data=form).json()["error"] == "invalid_grant"
+            assert httpx.post(base + "/board/mcp", json=init, headers={**hdrs, "Authorization": f"Bearer {t2}"}).status_code == 401
+        else:
+            assert first.json()["error"] == "invalid_grant"
+
+    # Deny sends Claude an error, and revoking from the Keys tab ends a working connection.
+    v3, c3 = _pkce()
+    p3, _ = _consent(obase, dane, cid, c3)
+    assert "error=access_denied" in _approve(obase, dane, _fields(p3.text), "deny").headers["location"]
+    p4, _ = _consent(obase, dane, cid, c3)
+    code4, _ = _code(_approve(obase, dane, _fields(p4.text)).headers["location"])
+    t4 = httpx.post(base + "/board/oauth/token", data={"grant_type": "authorization_code", "code": code4, "client_id": cid,
+                    "redirect_uri": CALLBACK, "code_verifier": v3}).json()
+    a4 = {**hdrs, "Authorization": f"Bearer {t4['access_token']}"}
+    assert httpx.post(base + "/board/mcp", json=init, headers=a4).status_code == 200
+    st = httpx.get(obase + "/api/state", headers=dane).json()
+    kid = next(k["id"] for k in st["keys"] if k["client_id"] == cid and not k["revoked_at"])
+    httpx.post(obase + f"/api/keys/{kid}/revoke", headers={**dane, "X-CSRF": st["csrf"]})
+    assert httpx.post(base + "/board/mcp", json=init, headers=a4).status_code == 401
+    assert httpx.post(base + "/board/oauth/token", data={"grant_type": "refresh_token", "refresh_token": t4["refresh_token"],
+                      "client_id": cid}).json()["error"] == "invalid_grant"
+    actions = {a["action"] for a in httpx.get(obase + "/api/state", headers=dane).json()["audit"]}
+    assert {"connector.approve", "connector.deny", "connector.revoke"} <= actions

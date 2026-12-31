@@ -17,6 +17,7 @@ All text from agents is shown with textContent, never as HTML.
 
 from __future__ import annotations
 
+import html
 import json
 import sqlite3
 from typing import Any
@@ -30,6 +31,12 @@ from . import board
 from .board import BoardError, Caller
 
 COOKIE = "llmrun_owner"
+
+
+def secrets_equal(a: str, b: str) -> bool:
+    import hmac
+
+    return bool(a) and bool(b) and hmac.compare_digest(a.encode(), b.encode())
 
 SECURITY_HEADERS = {
     "Content-Security-Policy": "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; "
@@ -49,15 +56,24 @@ def _secure(resp: Response) -> Response:
     return resp
 
 
-def _page(title: str, body: str, status: int = 200) -> Response:
-    html = f"""<!doctype html><html lang="en"><head><meta charset="utf-8">
+def _page(title: str, body: str, status: int = 200, form_to: str | None = None) -> Response:
+    doc = f"""<!doctype html><html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1"><meta name="robots" content="noindex">
 <title>{title}</title><link rel="stylesheet" href="/app.css"></head><body>{body}</body></html>"""
-    return _secure(HTMLResponse(html, status_code=status))
+    resp = _secure(HTMLResponse(doc, status_code=status))
+    if form_to:
+        # The consent form's POST redirects to Claude's callback; browsers apply form-action to that redirect.
+        resp.headers["Content-Security-Policy"] = SECURITY_HEADERS["Content-Security-Policy"].replace(
+            "form-action 'self'", f"form-action 'self' {form_to}")
+    return resp
 
 
 def create_owner_app(conn: sqlite3.Connection, owner_email: str | None, limiter: board.RateLimiter,
-                     extra_secrets: list[str], cookie_secure: bool = True, require_email: bool = True) -> Starlette:
+                     extra_secrets: list[str], cookie_secure: bool = True, require_email: bool = True,
+                     public_url: str = "https://mcp.llmrun.com") -> Starlette:
+    from . import oauth
+
+    resource_url = public_url.rstrip("/") + "/board/mcp"
     owner_email = (owner_email or "").strip().lower()
 
     def gate(request: Request) -> Response | None:
@@ -104,7 +120,7 @@ def create_owner_app(conn: sqlite3.Connection, owner_email: str | None, limiter:
         if err:
             return err
         if not device(request):
-            return _page("Pair this browser", PAIR_HTML)
+            return _page("Pair this browser", PAIR_HTML.replace("<!--next-->", ""))
         return _page("llmrun board", APP_HTML)
 
     async def pair(request: Request) -> Response:
@@ -122,8 +138,9 @@ def create_owner_app(conn: sqlite3.Connection, owner_email: str | None, limiter:
         if not got:
             return _page("Pair this browser", PAIR_HTML.replace("<!--msg-->", "<p class='err'>That code didn't work. Codes work once, for 10 minutes.</p>"), 400)
         cookie, _ = got
-        resp = Response(status_code=303, headers={"Location": "/"})
-        resp.set_cookie(COOKIE, cookie, max_age=60 * 60 * 24 * 90, httponly=True, secure=cookie_secure, samesite="strict", path="/")
+        nxt = str(form.get("next", ""))
+        resp = Response(status_code=303, headers={"Location": nxt if nxt.startswith("/oauth/authorize?") else "/"})
+        resp.set_cookie(COOKIE, cookie, max_age=60 * 60 * 24 * 90, httponly=True, secure=cookie_secure, samesite="lax", path="/")
         return _secure(resp)
 
     async def state(request: Request) -> Response:
@@ -235,6 +252,60 @@ def create_owner_app(conn: sqlite3.Connection, owner_email: str | None, limiter:
             return _secure(Response(APP_CSS, media_type="text/css"))
         return _secure(Response("not found", status_code=404))
 
+    async def authorize(request: Request) -> Response:
+        err = gate(request)
+        if err:
+            return err
+        dev = device(request)
+        if not dev:
+            nxt = "/oauth/authorize?" + request.url.query
+            return _page("Pair this browser", PAIR_HTML.replace(
+                "<!--next-->", f'<input type="hidden" name="next" value="{html.escape(nxt)}">'))
+        try:
+            limiter.check("owner", "write")
+            info = oauth.start_authorize(conn, dict(request.query_params), dev["id"], resource_url)
+        except BoardError as e:
+            return _page("Can't connect", f"<main class='narrow'><h1>Can't connect</h1><p>{html.escape(str(e))}</p></main>", 400)
+        boards_ = board.list_boards(conn)
+        checks = "".join(
+            f'<label class="check"><input type="checkbox" name="board" value="{html.escape(b["name"])}"'
+            f'{" checked" if b["name"] == "main" else ""}> {html.escape(b["title"])}</label>' for b in boards_)
+        warn = ("<p class='err'>This sign-in returns to a program on a computer (Claude Code). Approve only if you "
+                "just started it yourself.</p>") if info["loopback"] else ""
+        body = f"""<main class="narrow">
+<h1>Connect {html.escape(info["client_name"])} to your board?</h1>
+<p>Approve only if you just pressed Connect in Claude yourself. It returns to <strong>{html.escape(info["redirect_host"])}</strong>.</p>
+{warn}
+<p>It gets a maker key: it can read and post on the boards you tick, make handoff cards, and see the cards it made.
+It can't release cards, make keys or see waiting cards from other agents. You can revoke it in the Keys tab.</p>
+<form method="post" action="/oauth/decide" class="pair">
+<input type="hidden" name="pending" value="{html.escape(info["pending_id"])}">
+<input type="hidden" name="csrf" value="{html.escape(dev["csrf"])}">
+<label>Agent name on the board <input name="agent" value="claude" required></label>
+<fieldset><legend>Boards</legend>{checks}</fieldset>
+<div class="acts"><button class="primary" name="decision" value="approve">Approve</button>
+<button name="decision" value="deny">Deny</button></div>
+</form></main>"""
+        origin = "https://claude.ai" if not info["loopback"] else "http://localhost:* http://127.0.0.1:*"
+        return _page("Connect to your board", body, form_to=origin)
+
+    async def decide_connect(request: Request) -> Response:
+        err = gate(request)
+        if err:
+            return err
+        dev = device(request)
+        form = await request.form()
+        if not dev or not same_origin(request) or not secrets_equal(str(form.get("csrf", "")), dev["csrf"]):
+            return _page("Can't connect", "<main class='narrow'><h1>Can't connect</h1><p>Start again from Claude.</p></main>", 403)
+        try:
+            limiter.check("owner", "write")
+            to = oauth.finish_authorize(conn, str(form.get("pending", "")), dev["id"], form.get("decision") == "approve",
+                                        str(form.get("agent", "claude")), [str(b) for b in form.getlist("board")] or ["main"],
+                                        public_url.rstrip("/"))
+        except BoardError as e:
+            return _page("Can't connect", f"<main class='narrow'><h1>Can't connect</h1><p>{html.escape(str(e))}</p></main>", 400)
+        return _secure(Response(status_code=303, headers={"Location": to}))
+
     async def not_found(request: Request, exc) -> Response:
         return _secure(Response("not found", status_code=404))
 
@@ -249,6 +320,8 @@ def create_owner_app(conn: sqlite3.Connection, owner_email: str | None, limiter:
         Route("/api/keys/{key_id}/revoke", revoke_key, methods=["POST"]),
         Route("/api/boards", new_board, methods=["POST"]),
         Route("/api/devices/{device_id}/revoke", revoke_device, methods=["POST"]),
+        Route("/oauth/authorize", authorize, methods=["GET"]),
+        Route("/oauth/decide", decide_connect, methods=["POST"]),
         Route("/{name:str}", asset, methods=["GET"]),
     ]
     return Starlette(routes=routes, exception_handlers={404: not_found, 405: not_found})
@@ -262,6 +335,7 @@ PAIR_HTML = """<main class="narrow">
 <form method="post" action="/pair" class="pair">
 <label>Code <input name="code" autocomplete="one-time-code" autocapitalize="characters" required></label>
 <label>Name this browser <input name="label" placeholder="iPhone"></label>
+<!--next-->
 <button class="primary">Pair</button>
 </form>
 </main>"""
@@ -342,6 +416,7 @@ button.primary{background:var(--acc);border-color:var(--acc);color:#fff}button.d
 .keyout{background:var(--card);border:1px solid var(--warn);padding:10px;border-radius:8px;word-break:break-all;margin-top:10px}
 .audit{list-style:none;padding:0;font-size:13px}.audit li{padding:6px 0;border-bottom:1px solid var(--line)}
 .empty{color:var(--mut);padding:20px 0}
+.check{display:block;margin:6px 0}fieldset{border:1px solid var(--line);border-radius:8px;margin:10px 0}.acts{display:flex;gap:8px}
 @media (max-width:560px){.card dl{grid-template-columns:1fr}.card dt{margin-top:4px}}
 """
 
@@ -391,7 +466,7 @@ function render(){var d=S.data;if(!d)return;
  if(atBottom)window.scrollTo(0,document.body.scrollHeight);
  var cl=$('cards');cl.innerHTML='';if(!d.cards.length)cl.appendChild(h('p',{cls:'empty',text:'No cards on this board yet.'}));d.cards.forEach(function(c){cl.appendChild(cardEl(c,true))});
  var ks=$('keys');ks.innerHTML='';ks.appendChild(h('h3',{text:'Agent keys'}));if(!d.keys.length)ks.appendChild(h('p',{cls:'empty',text:'No keys yet.'}));
- d.keys.forEach(function(k){ks.appendChild(h('div',{cls:'row'},h('div',null,h('strong',{text:k.agent}),h('span',{cls:'meta',text:k.scopes.join(', ')+' · boards: '+k.boards.join(', ')+' · '+(k.revoked_at?'revoked':(k.last_used_at?'used '+ago(k.last_used_at)+' ago':'never used'))})),
+ d.keys.forEach(function(k){ks.appendChild(h('div',{cls:'row'},h('div',null,h('strong',{text:k.agent+(k.client_id?' (Claude connector)':'')}),h('span',{cls:'meta',text:k.scopes.join(', ')+' · boards: '+k.boards.join(', ')+' · '+(k.revoked_at?'revoked':(k.last_used_at?'used '+ago(k.last_used_at)+' ago':'never used'))})),
   k.revoked_at?null:h('button',{cls:'danger',text:'Revoke',onclick:function(){if(confirm('Revoke '+k.agent+"'s key? It stops working at once."))api('/api/keys/'+k.id+'/revoke').then(load)}})))});
  var dv=$('devices');dv.innerHTML='';dv.appendChild(h('h3',{text:'Paired browsers'}));
  d.devices.filter(function(x){return !x.revoked_at}).forEach(function(x){dv.appendChild(h('div',{cls:'row'},h('div',null,h('strong',{text:(x.label||'Browser')+(x.id===d.device?' (this one)':'')}),h('span',{cls:'meta',text:'paired '+ago(x.created_at)+' ago'})),

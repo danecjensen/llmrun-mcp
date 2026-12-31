@@ -179,7 +179,7 @@ def init(conn: sqlite3.Connection) -> None:
 
 # ---------------------------------------------------------------- secrets
 
-_OWN_KEY = re.compile(r"lrb_[a-z0-9]{10}_[A-Za-z0-9_\-]{20,}")
+_OWN_KEY = re.compile(r"lrb_[a-z0-9]{10}_[A-Za-z0-9_\-]{20,}|lr[ar]_[A-Za-z0-9_\-]{30,}")
 
 
 def find_secret(text: str, extra: list[str] | None = None) -> str | None:
@@ -228,6 +228,8 @@ class RateLimiter:
         "card": (20, 3600),       # 20 new cards an hour
         "pair": (5, 900),         # 5 owner pairing attempts per 15 minutes, for everyone together
         "bad_key": (20, 300),     # 20 bad keys per 5 minutes, for everyone together
+        "register": (20, 3600),   # 20 OAuth client registrations an hour, for everyone together
+        "token": (60, 300),       # 60 OAuth token requests per 5 minutes, for everyone together
     }
 
     def __init__(self) -> None:

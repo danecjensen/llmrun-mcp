@@ -367,17 +367,22 @@ class PublicApp:
     refused on /board/mcp. The owner page is not served here at all.
     """
 
-    def __init__(self, main: ASGIApp, main_starlette, board_app: ASGIApp, board_starlette):
+    def __init__(self, main: ASGIApp, main_starlette, board_app: ASGIApp, board_starlette, oauth_app: ASGIApp):
         self.main = main
         self.board = board_app
+        self.oauth = oauth_app
         self.lifespans = [main_starlette, board_starlette]
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if scope["type"] == "lifespan":
             await self._lifespan(scope, receive, send)
             return
+        from .oauth import OAuthPublic
+
         path = scope.get("path", "")
-        if path == "/board/mcp" or path.startswith("/board/"):
+        if OAuthPublic.handles(path):
+            await self.oauth(scope, receive, send)
+        elif path == "/board/mcp" or path.startswith("/board/"):
             await self.board(scope, receive, send)
         else:
             await self.main(scope, receive, send)
@@ -400,13 +405,17 @@ class PublicApp:
 
 
 def create_apps(db_path: str, token: str | None, owner_email: str | None = None, cookie_secure: bool = True,
-                require_owner_email: bool = True):
+                require_owner_email: bool = True, public_url: str | None = None, owner_url: str | None = None):
     """Build (public app, owner app). They share one database connection and one set of rate limits."""
-    from . import board, board_server, owner_web
+    from . import board, board_server, oauth, owner_web
+
+    public_url = (public_url or os.environ.get("LLMRUN_PUBLIC_URL") or "https://mcp.llmrun.com").rstrip("/")
+    owner_url = (owner_url or os.environ.get("LLMRUN_OWNER_URL") or "https://llmrun.exe.xyz:8100").rstrip("/")
 
     mcp = create_server(db_path)
     conn = mcp.db  # type: ignore[attr-defined]
     board.init(conn)
+    oauth.init(conn)
     limiter = board.RateLimiter()
     extra = [token] if token else []
     security = TransportSecuritySettings(enable_dns_rebinding_protection=False)
@@ -415,9 +424,11 @@ def create_apps(db_path: str, token: str | None, owner_email: str | None = None,
     board_star = bmcp.streamable_http_app(streamable_http_path="/board/mcp", stateless_http=True, json_response=True,
                                           transport_security=security, host="0.0.0.0")
     main = BearerAuth(main_star, token) if token else main_star
-    public = PublicApp(main, main_star, board_server.BoardKeyAuth(board_star, conn, limiter), board_star)
+    prm_url = public_url + "/.well-known/oauth-protected-resource/board/mcp"
+    public = PublicApp(main, main_star, board_server.BoardKeyAuth(board_star, conn, limiter, prm_url), board_star,
+                       oauth.OAuthPublic(conn, limiter, public_url, owner_url))
     owner = owner_web.create_owner_app(conn, owner_email, limiter, extra, cookie_secure=cookie_secure,
-                                       require_email=require_owner_email)
+                                       require_email=require_owner_email, public_url=public_url)
     return public, owner
 
 

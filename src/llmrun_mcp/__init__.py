@@ -110,8 +110,11 @@ def _admin_conn(args):
     from . import board, db
     from .server import default_db_path
 
+    from . import oauth
+
     conn = db.connect(args.db or default_db_path())
     board.init(conn)
+    oauth.init(conn)
     return conn
 
 
