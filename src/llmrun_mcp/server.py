@@ -325,13 +325,13 @@ def create_server(db_path: str = ":memory:") -> MCPServer:
 
     @mcp.custom_route("/", methods=["GET"])
     async def index(_: Request) -> JSONResponse:
+        # Behind the token since Dec 2026: it used to show counts to anyone.
         return JSONResponse(
             {
                 "name": "llmrun",
                 "mcp_endpoint": "/mcp",
                 "skills": conn.execute("SELECT COUNT(*) FROM skills").fetchone()[0],
                 "traces": conn.execute("SELECT COUNT(*) FROM traces").fetchone()[0],
-                "docs": "https://github.com/danecjensen/llmrun-mcp",
             }
         )
 
@@ -340,9 +340,9 @@ def create_server(db_path: str = ":memory:") -> MCPServer:
 
 
 class BearerAuth:
-    """Require `Authorization: Bearer <token>` on everything except health and index."""
+    """Require `Authorization: Bearer <token>` on everything except the health check."""
 
-    OPEN_PATHS = {"/healthz", "/"}
+    OPEN_PATHS = {"/healthz"}
 
     def __init__(self, app: ASGIApp, token: str):
         self.app = app
@@ -354,27 +354,76 @@ class BearerAuth:
             auth = headers.get(b"authorization", b"")
             supplied = auth[7:].strip() if auth[:7].lower() == b"bearer " else b""
             if not supplied or not hmac.compare_digest(supplied, self.token):
-                resp = JSONResponse(
-                    {"error": "unauthorized", "hint": "send Authorization: Bearer <LLMRUN_TOKEN>"},
-                    status_code=401,
-                    headers={"WWW-Authenticate": "Bearer"},
-                )
+                resp = JSONResponse({"error": "unauthorized"}, status_code=401, headers={"WWW-Authenticate": "Bearer"})
                 await resp(scope, receive, send)
                 return
         await self.app(scope, receive, send)
 
 
-def create_app(db_path: str, token: str | None) -> ASGIApp:
+class PublicApp:
+    """The public port: /board/mcp for agent keys, everything else for the main token.
+
+    The two never mix: a board key is refused on /mcp and the main token is
+    refused on /board/mcp. The owner page is not served here at all.
+    """
+
+    def __init__(self, main: ASGIApp, main_starlette, board_app: ASGIApp, board_starlette):
+        self.main = main
+        self.board = board_app
+        self.lifespans = [main_starlette, board_starlette]
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] == "lifespan":
+            await self._lifespan(scope, receive, send)
+            return
+        path = scope.get("path", "")
+        if path == "/board/mcp" or path.startswith("/board/"):
+            await self.board(scope, receive, send)
+        else:
+            await self.main(scope, receive, send)
+
+    async def _lifespan(self, scope: Scope, receive: Receive, send: Send) -> None:
+        from contextlib import AsyncExitStack
+
+        msg = await receive()
+        assert msg["type"] == "lifespan.startup"
+        async with AsyncExitStack() as stack:
+            try:
+                for app in self.lifespans:
+                    await stack.enter_async_context(app.router.lifespan_context(app))
+            except Exception as e:  # noqa: BLE001
+                await send({"type": "lifespan.startup.failed", "message": str(e)})
+                return
+            await send({"type": "lifespan.startup.complete"})
+            msg = await receive()
+        await send({"type": "lifespan.shutdown.complete"})
+
+
+def create_apps(db_path: str, token: str | None, owner_email: str | None = None, cookie_secure: bool = True,
+                require_owner_email: bool = True):
+    """Build (public app, owner app). They share one database connection and one set of rate limits."""
+    from . import board, board_server, owner_web
+
     mcp = create_server(db_path)
-    app = mcp.streamable_http_app(
-        stateless_http=True,
-        json_response=True,
-        # Bearer auth already blocks DNS-rebinding style requests; behind a
-        # proxy the Host header is the public domain, so don't pin it.
-        transport_security=TransportSecuritySettings(enable_dns_rebinding_protection=False),
-        host="0.0.0.0",
-    )
-    return BearerAuth(app, token) if token else app
+    conn = mcp.db  # type: ignore[attr-defined]
+    board.init(conn)
+    limiter = board.RateLimiter()
+    extra = [token] if token else []
+    security = TransportSecuritySettings(enable_dns_rebinding_protection=False)
+    main_star = mcp.streamable_http_app(stateless_http=True, json_response=True, transport_security=security, host="0.0.0.0")
+    bmcp = board_server.create_board_server(conn, limiter, extra)
+    board_star = bmcp.streamable_http_app(streamable_http_path="/board/mcp", stateless_http=True, json_response=True,
+                                          transport_security=security, host="0.0.0.0")
+    main = BearerAuth(main_star, token) if token else main_star
+    public = PublicApp(main, main_star, board_server.BoardKeyAuth(board_star, conn, limiter), board_star)
+    owner = owner_web.create_owner_app(conn, owner_email, limiter, extra, cookie_secure=cookie_secure,
+                                       require_email=require_owner_email)
+    return public, owner
+
+
+def create_app(db_path: str, token: str | None) -> ASGIApp:
+    """The public app alone (kept for callers of the v1 API)."""
+    return create_apps(db_path, token)[0]
 
 
 def default_db_path() -> str:

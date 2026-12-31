@@ -6,6 +6,7 @@ APP_DIR="$HOME/llmrun-mcp"
 CONF_DIR="$HOME/.config/llmrun"
 ENV_FILE="$CONF_DIR/env"
 PORT="${LLMRUN_PORT:-8000}"
+OWNER_PORT="${LLMRUN_OWNER_PORT:-8100}"
 
 if ! command -v uv >/dev/null 2>&1 && [ ! -x "$HOME/.local/bin/uv" ]; then
   curl -LsSf https://astral.sh/uv/install.sh | sh
@@ -26,6 +27,21 @@ LLMRUN_PORT=$PORT
 CONF
   echo "NEW_TOKEN=$TOKEN"
 fi
+chmod 600 "$ENV_FILE"
+
+# Owner page settings (added in the board release). Never overwrite what's there.
+grep -q '^LLMRUN_OWNER_PORT=' "$ENV_FILE" || echo "LLMRUN_OWNER_PORT=$OWNER_PORT" >> "$ENV_FILE"
+if [ -n "${SET_OWNER_EMAIL:-}" ]; then
+  grep -v '^LLMRUN_OWNER_EMAIL=' "$ENV_FILE" > "$ENV_FILE.tmp" || true
+  echo "LLMRUN_OWNER_EMAIL=$SET_OWNER_EMAIL" >> "$ENV_FILE.tmp"
+  mv "$ENV_FILE.tmp" "$ENV_FILE"; chmod 600 "$ENV_FILE"
+  echo "owner page: set to the exe.dev sign-in you gave"
+fi
+grep -q '^LLMRUN_OWNER_EMAIL=.' "$ENV_FILE" || echo "owner page: OFF until you deploy with LLMRUN_OWNER_EMAIL=you@example.com" >&2
+
+# Back up the database before the new code starts (keeps the last 10).
+set -a; . "$ENV_FILE"; set +a
+uv run --no-dev llmrun-mcp backup --db "$LLMRUN_DB" || { echo "backup failed; not restarting" >&2; exit 1; }
 
 if [ -d /run/systemd/system ]; then
   sudo tee /etc/systemd/system/llmrun-mcp.service >/dev/null <<UNIT

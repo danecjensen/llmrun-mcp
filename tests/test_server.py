@@ -134,7 +134,7 @@ def test_http_auth_and_import(tmp_path: Path):
     env = {"LLMRUN_TOKEN": "secret-token", "PATH": "/usr/bin:/bin"}
     proc = subprocess.Popen(
         [sys.executable, "-m", "llmrun_mcp", "serve", "--host", "127.0.0.1", "--port", str(port),
-         "--db", str(tmp_path / "t.db")], env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+         "--db", str(tmp_path / "t.db"), "--owner-port", "0"], env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
     try:
         base = f"http://127.0.0.1:{port}"
         for _ in range(100):
@@ -171,7 +171,8 @@ def test_http_auth_and_import(tmp_path: Path):
         assert out.stdout.count("published tr_") == 2, out.stdout
         again = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
         assert "no new sessions found" in again.stdout
-        traces = httpx.get(base + "/").json()["traces"]
+        assert httpx.get(base + "/").status_code == 401  # no counts for anyone without the token
+        traces = httpx.get(base + "/", headers={"Authorization": "Bearer secret-token"}).json()["traces"]
         assert traces == 2
     finally:
         proc.terminate()
