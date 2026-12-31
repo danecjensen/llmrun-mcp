@@ -4,6 +4,14 @@
   llmrun-mcp import PATH...         publish old workflows (SKILL.md / .md files) to a server
   llmrun-mcp publish-sessions       publish your recent Claude Code / Codex sessions as traces
   llmrun-mcp new-token              print a random token for LLMRUN_TOKEN
+
+Board admin (run on the server, where the database is; deploy/admin.sh does it over ssh):
+  llmrun-mcp keys create --agent muse --role worker [--board main]
+  llmrun-mcp keys list | keys revoke KEY_ID
+  llmrun-mcp boards list | boards create NAME
+  llmrun-mcp owner-pair               one-time code to pair a browser with the owner page
+  llmrun-mcp owner-devices [--revoke-all | --revoke ID]
+  llmrun-mcp backup [DIR]             copy the database (also done on every deploy)
 """
 
 from __future__ import annotations
@@ -25,6 +33,39 @@ def main(argv: list[str] | None = None) -> None:
     s.add_argument("--port", type=int, default=int(os.environ.get("LLMRUN_PORT", "8000")))
     s.add_argument("--db", default=None, help="SQLite path (default $LLMRUN_DB or ~/.local/share/llmrun/llmrun.db)")
     s.add_argument("--no-auth", action="store_true", help="allow running without LLMRUN_TOKEN (local dev only)")
+    s.add_argument("--owner-port", type=int, default=int(os.environ.get("LLMRUN_OWNER_PORT", "8100")),
+                   help="private port for the owner page (0 turns it off)")
+    s.add_argument("--owner-email", default=os.environ.get("LLMRUN_OWNER_EMAIL"),
+                   help="exe.dev sign-in email allowed on the owner page")
+    s.add_argument("--insecure-local-owner", action="store_true",
+                   help="local dev only: owner page without the exe.dev header check or Secure cookies")
+
+    k = sub.add_parser("keys", help="make, list and revoke agent keys for the board")
+    k.add_argument("action", choices=["create", "list", "revoke"])
+    k.add_argument("key_id", nargs="?")
+    k.add_argument("--agent")
+    k.add_argument("--role", choices=["maker", "worker", "talker"])
+    k.add_argument("--board", action="append", default=[], help="board the key may use (repeatable, default main)")
+    k.add_argument("--note")
+    k.add_argument("--db", default=None)
+
+    b = sub.add_parser("boards", help="list or create boards")
+    b.add_argument("action", choices=["list", "create"])
+    b.add_argument("name", nargs="?")
+    b.add_argument("--title")
+    b.add_argument("--db", default=None)
+
+    op = sub.add_parser("owner-pair", help="print a one-time code that pairs a browser with the owner page")
+    op.add_argument("--db", default=None)
+    od = sub.add_parser("owner-devices", help="list or sign out paired browsers")
+    od.add_argument("--revoke", metavar="ID")
+    od.add_argument("--revoke-all", action="store_true")
+    od.add_argument("--db", default=None)
+
+    bk = sub.add_parser("backup", help="copy the database to DIR (default next to it, in backups/)")
+    bk.add_argument("dir", nargs="?", type=Path)
+    bk.add_argument("--keep", type=int, default=10)
+    bk.add_argument("--db", default=None)
 
     i = sub.add_parser("import", help="publish SKILL.md / markdown workflow files to a server")
     i.add_argument("paths", nargs="+", type=Path)
@@ -61,19 +102,136 @@ def main(argv: list[str] | None = None) -> None:
         sys.exit(asyncio.run(_publish_sessions(args)))
     elif args.cmd == "new-token":
         print(secrets.token_urlsafe(32))
+    else:
+        sys.exit(_admin(args))
+
+
+def _admin_conn(args):
+    from . import board, db
+    from .server import default_db_path
+
+    from . import oauth
+
+    conn = db.connect(args.db or default_db_path())
+    board.init(conn)
+    oauth.init(conn)
+    return conn
+
+
+def _admin(args: argparse.Namespace) -> int:
+    import json
+
+    from . import board
+
+    if args.cmd == "backup":
+        return _backup(args)
+    conn = _admin_conn(args)
+    try:
+        if args.cmd == "keys":
+            if args.action == "list":
+                for kr in board.list_keys(conn):
+                    state = "revoked" if kr["revoked_at"] else f"last used {kr['last_used_at'] or 'never'}"
+                    print(f"{kr['id']}  {kr['agent']:12} {','.join(kr['scopes']):18} boards={','.join(kr['boards'])}  {state}")
+                return 0
+            if args.action == "revoke":
+                if not args.key_id:
+                    print("usage: llmrun-mcp keys revoke KEY_ID", file=sys.stderr)
+                    return 2
+                print(json.dumps(board.revoke_key(conn, args.key_id, "shell"), indent=2))
+                return 0
+            if not args.agent or not args.role:
+                print("usage: llmrun-mcp keys create --agent NAME --role maker|worker|talker [--board main]", file=sys.stderr)
+                return 2
+            key, rec = board.create_key(conn, args.agent, board.ROLE_SCOPES[args.role], args.board or ["main"], args.note)
+            print(f"Key for {rec['agent']} ({', '.join(rec['scopes'])}; boards: {', '.join(rec['boards'])}).")
+            print("It is shown once. Put it straight into the agent's settings, not in a chat:\n")
+            print(f"  {key}\n")
+            print(f"Revoke it any time: llmrun-mcp keys revoke {rec['id']}")
+            return 0
+        if args.cmd == "boards":
+            if args.action == "list":
+                for br in board.list_boards(conn):
+                    print(f"{br['name']:20} {br['title']}")
+                return 0
+            print(json.dumps(board.create_board(conn, args.name or "", args.title)))
+            return 0
+        if args.cmd == "owner-pair":
+            code = board.new_pair_code(conn)
+            print(f"Pairing code (works once, for 10 minutes): {code}")
+            return 0
+        if args.cmd == "owner-devices":
+            if args.revoke or args.revoke_all:
+                n = board.revoke_devices(conn, None if args.revoke_all else args.revoke)
+                print(f"signed out {n} browser(s)")
+                return 0
+            for d in board.list_devices(conn):
+                print(f"{d['id']}  {(d['label'] or '-')[:30]:30} paired {d['created_at']}  "
+                      f"{'revoked' if d['revoked_at'] else 'last seen ' + str(d['last_seen_at'])}")
+            return 0
+    except board.BoardError as e:
+        print(f"error: {e}", file=sys.stderr)
+        return 1
+    return 2
+
+
+def _backup(args: argparse.Namespace) -> int:
+    import sqlite3
+    from datetime import UTC, datetime
+
+    from .server import default_db_path
+
+    src = Path(args.db or default_db_path())
+    if not src.exists():
+        print(f"no database at {src}; nothing to back up")
+        return 0
+    out_dir = args.dir or src.parent / "backups"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    os.chmod(out_dir, 0o700)
+    dest = out_dir / f"llmrun-{datetime.now(UTC).strftime('%Y%m%dT%H%M%SZ')}.db"
+    with sqlite3.connect(src) as a, sqlite3.connect(dest) as b:
+        a.backup(b)
+    os.chmod(dest, 0o600)
+    old = sorted(out_dir.glob("llmrun-*.db"))[: -args.keep] if args.keep > 0 else []
+    for f in old:
+        f.unlink()
+    print(f"backup: {dest}")
+    return 0
 
 
 def _serve(args: argparse.Namespace) -> None:
     import uvicorn
 
-    from .server import create_app, default_db_path
+    from .server import create_apps, default_db_path
 
     token = os.environ.get("LLMRUN_TOKEN")
     if not token and not args.no_auth:
         sys.exit("LLMRUN_TOKEN is not set. Set it, or pass --no-auth for local testing.")
     db_path = args.db or default_db_path()
-    print(f"llmrun: db={db_path} auth={'on' if token else 'OFF'} http://{args.host}:{args.port}/mcp", flush=True)
-    uvicorn.run(create_app(db_path, token), host=args.host, port=args.port, proxy_headers=True, forwarded_allow_ips="*")
+    local = args.insecure_local_owner
+    public, owner = create_apps(db_path, token, args.owner_email, cookie_secure=not local, require_owner_email=not local)
+    print(f"llmrun: db={db_path} auth={'on' if token else 'OFF'} http://{args.host}:{args.port}/mcp "
+          f"board=/board/mcp owner_page={'port ' + str(args.owner_port) if args.owner_port else 'off'}"
+          f"{' (INSECURE local mode)' if local else ''}", flush=True)
+    import contextlib
+    import signal
+
+    class _Server(uvicorn.Server):
+        @contextlib.contextmanager
+        def capture_signals(self):  # one handler below stops both servers
+            yield
+
+    common = dict(proxy_headers=True, forwarded_allow_ips="*", server_header=False, log_level="info")
+    servers = [_Server(uvicorn.Config(public, host=args.host, port=args.port, **common))]
+    if args.owner_port:
+        servers.append(_Server(uvicorn.Config(owner, host=args.host, port=args.owner_port, lifespan="off", **common)))
+
+    async def run_all():
+        loop = asyncio.get_running_loop()
+        for sig in (signal.SIGINT, signal.SIGTERM):
+            loop.add_signal_handler(sig, lambda: [setattr(s, "should_exit", True) for s in servers])
+        await asyncio.gather(*(s.serve() for s in servers))
+
+    asyncio.run(run_all())
 
 
 def _mcp_client(url: str, token: str | None):

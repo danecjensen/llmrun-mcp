@@ -8,8 +8,10 @@ cd "$(git rev-parse --show-toplevel)"
 
 echo "-> shipping $(git rev-parse --short HEAD) to $HOST"
 git archive --format=tar HEAD | ssh "$HOST" 'mkdir -p ~/llmrun-mcp && tar -x -C ~/llmrun-mcp'
-OUT="$(ssh "$HOST" 'bash ~/llmrun-mcp/deploy/setup.sh')"
+# LLMRUN_OWNER_EMAIL (your exe.dev sign-in) is passed once and kept on the VM, never in the repo.
+OUT="$(ssh "$HOST" "SET_OWNER_EMAIL=$(printf %q "${LLMRUN_OWNER_EMAIL:-}") bash ~/llmrun-mcp/deploy/setup.sh")"
 echo "$OUT" | grep -v '^NEW_TOKEN=' || true
+echo "-> owner page: https://$HOST:8100/  (exe.dev sign-in, then pair this browser: ./deploy/admin.sh $VM owner-pair)"
 
 TOKEN="$(echo "$OUT" | sed -n 's/^NEW_TOKEN=//p')"
 if [ -n "$TOKEN" ]; then
