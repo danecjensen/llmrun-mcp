@@ -84,6 +84,35 @@ def test_card_lifecycle_and_who_sees_what(conn):
         assert a in actions
 
 
+def test_batch_release_is_owner_only_and_all_or_nothing(conn):
+    claude, muse, _ = keys(conn)
+    owner = Caller.owner()
+    a = board.create_card(conn, claude, "main", **CARD, for_agent="muse")
+    b = board.create_card(conn, claude, "main", **{**CARD, "title": "Second step"}, for_agent="muse")
+
+    # No agent key can release in a batch, whatever it claims Dane said.
+    for who in (claude, muse):
+        with pytest.raises(Forbidden):
+            board.release_cards(conn, who, [a["id"], b["id"]], "Dane said yes on his other board")
+    assert {c["status"] for c in board.list_cards(conn, owner, "main")} == {"waiting"}
+
+    # Bad input releases nothing.
+    for bad in ([], [True], ["1"], list(range(1, 60))):
+        with pytest.raises(BoardError):
+            board.release_cards(conn, owner, bad)
+    board.decide_card(conn, owner, b["id"], "decline")
+    with pytest.raises(BoardError):
+        board.release_cards(conn, owner, [a["id"], b["id"]])
+    assert board.get_card(conn, owner, a["id"])["status"] == "waiting"
+
+    c = board.create_card(conn, claude, "main", **{**CARD, "title": "Third step"}, for_agent="muse")
+    out = board.release_cards(conn, owner, [a["id"], c["id"], a["id"]], "Both fine.")
+    assert out["released"] == [a["id"], c["id"]]
+    got = {x["id"]: x for x in board.list_cards(conn, muse)}
+    assert set(got) == {a["id"], c["id"]} and all(x["released_by_dane"] and x["owner_note"] == "Both fine." for x in got.values())
+    assert [x for x in board.list_audit(conn, 20) if x["action"] == "card.release"]
+
+
 def test_scopes_and_boards(conn):
     claude, muse, _ = keys(conn)
     with pytest.raises(Forbidden):
@@ -322,6 +351,10 @@ async def test_http_end_to_end(server, tmp_path):
         assert httpx.post(release, json={"decision": "release"}, headers={**ch, "X-CSRF": s["csrf"], "Origin": "https://evil.example"}).status_code == 403
         # The exe.dev header alone, or the cookie without it, isn't enough.
         assert httpx.post(release, json={"decision": "release"}, headers={"Cookie": f"llmrun_owner={cookie}", "X-CSRF": s["csrf"]}).status_code == 403
+        batch = obase + "/api/cards/release"
+        assert httpx.post(batch, json={"ids": [card["id"]]}, headers=ch).status_code == 403  # no CSRF
+        assert httpx.post(batch, json={"ids": [card["id"]]}, headers={"Cookie": f"llmrun_owner={cookie}", "X-CSRF": s["csrf"]}).status_code == 403
+        assert s["waiting_cards"][0]["id"] == card["id"]
         ok = httpx.post(release, json={"decision": "release", "note": "main branch only"}, headers={**ch, "X-CSRF": s["csrf"], "Origin": f"http://{host}"})
         assert ok.json()["result"]["status"] == "released"
         dane = httpx.post(obase + "/api/post", json={"board": "main", "body": "Muse, take this one."}, headers={**ch, "X-CSRF": s["csrf"]})

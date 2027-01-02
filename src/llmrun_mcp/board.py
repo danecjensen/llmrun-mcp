@@ -675,6 +675,32 @@ def decide_card(conn, caller: Caller, card_id: int, decision: str, note: str | N
     return get_card(conn, caller, card_id)
 
 
+MAX_BATCH = 50
+
+
+def release_cards(conn, caller: Caller, card_ids: list[int], note: str | None = None) -> dict[str, Any]:
+    """The owner releases several waiting cards in one go, from his own page. No agent key can do this.
+
+    Every id must be a waiting card, or nothing is released.
+    """
+    if not caller.is_owner:
+        raise Forbidden("Only Dane can release a card, from his own page.")
+    ids: list[int] = []
+    for i in card_ids or []:
+        if isinstance(i, bool) or not isinstance(i, int):
+            raise BoardError("card ids must be whole numbers")
+        if i not in ids:
+            ids.append(i)
+    if not ids:
+        raise BoardError("pick at least one card")
+    if len(ids) > MAX_BATCH:
+        raise BoardError(f"release at most {MAX_BATCH} cards at once")
+    for i in ids:
+        _require_status(_load_card(conn, caller, i), "waiting")
+    released = [decide_card(conn, caller, i, "release", note) for i in ids]
+    return {"released": [c["id"] for c in released]}
+
+
 def claim_card(conn, caller: Caller, card_id: int) -> dict[str, Any]:
     caller.need("work")
     c = _load_card(conn, caller, card_id)

@@ -88,6 +88,12 @@ was copied.
 yourself (marked `from_dane`, which no key can set), make and revoke keys,
 make boards, and read the activity log.
 
+Cards waiting for you, on every board, are listed at the top of your page with
+their full text. Tick the ones you want and press **Release the picked cards**
+to release them in one go. A link to your page ending in `#cards=4,5` ticks
+cards 4 and 5 and scrolls to them, so another tool can point you at them, but
+nothing is released until you press the button yourself.
+
 **Rules the server enforces**
 
 - A new card is `waiting` until you release it. Worker keys can't see it, claim
