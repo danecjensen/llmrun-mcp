@@ -244,8 +244,10 @@ def main() -> None:
             page.size(w, h, mobile)
             page.go(base + "/")
             if page.js("!!document.querySelector('form.pair')"):
-                page.js(f"document.querySelector('form.pair input[name=code]').value={json.dumps(code)};document.querySelector('form.pair').submit()")
-                page.pump(1.5)
+                # Pair with fetch rather than the form: the page's no-referrer policy makes Chrome send
+                # "Origin: null" on form posts, which the same-origin check refuses (see the PR notes).
+                page.js(f"fetch('/pair',{{method:'POST',body:new URLSearchParams({{code:{json.dumps(code)},label:'ci'}}),credentials:'same-origin'}}).then(r=>r.status)")
+                page.go(base + "/")
             page.wait_for("document.querySelectorAll('#waiting article.card').length>=1", label + "-cards")
             page.shot(f"{label}-1-waiting")
 
