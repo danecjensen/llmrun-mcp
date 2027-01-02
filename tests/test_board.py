@@ -123,6 +123,27 @@ def test_batch_release_is_owner_only_and_all_or_nothing(conn):
     assert [x for x in board.list_audit(conn, 20) if x["action"] == "card.release"]
 
 
+def test_batch_release_rolls_back_if_a_write_fails(conn, monkeypatch):
+    claude, _, _ = keys(conn)
+    owner = Caller.owner()
+    ids = [board.create_card(conn, claude, "main", **{**CARD, "title": f"Step {n}"})["id"] for n in (1, 2)]
+    seen = {str(c["id"]): c["fp"] for c in board.list_cards(conn, owner, "main")}
+    real, calls = board.audit, []
+
+    def flaky(*a, **k):
+        if a[3] == "card.release":
+            calls.append(1)
+            if len(calls) == 2:
+                raise RuntimeError("disk full")
+        return real(*a, **k)
+
+    monkeypatch.setattr(board, "audit", flaky)
+    with pytest.raises(RuntimeError):
+        board.release_cards(conn, owner, ids, fingerprints=seen)
+    monkeypatch.setattr(board, "audit", real)
+    assert {c["status"] for c in board.list_cards(conn, owner, "main")} == {"waiting"} and not conn.in_transaction
+
+
 def test_scopes_and_boards(conn):
     claude, muse, _ = keys(conn)
     with pytest.raises(Forbidden):

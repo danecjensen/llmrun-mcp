@@ -201,6 +201,9 @@ def create_owner_app(conn: sqlite3.Connection, owner_email: str | None, limiter:
         d = await _json(request)
         decision = str(d.get("decision") or "")
         fp = d.get("fp")
+        if d.get("note") is not None and not isinstance(d.get("note"), str):
+            return _secure(JSONResponse({"ok": False, "error": "note must be text"}, status_code=400))
+        board.sweep(conn)
         if decision == "release" and not isinstance(fp, str):
             return _secure(JSONResponse({"ok": False, "error": "reload the page and read the card again"}, status_code=400))
         return _ok(board.decide_card, conn, Caller.owner(), int(request.path_params["card_id"]),
@@ -459,17 +462,17 @@ function pill(s){return h('span',{cls:'pill '+s,text:s})}
 var LABELS=[['need','Need'],['why_blocked','Why blocked'],['where','Where'],['check','How to check'],['dont_touch',"Don't touch"],['result','Result'],['owner_note','Your note']];
 function cardEl(c,actions){
  var dl=h('dl');LABELS.forEach(function(p){if(c[p[0]]){dl.appendChild(h('dt',{text:p[1]}));dl.appendChild(h('dd',{text:c[p[0]]}))}});
- var meta=[c.created_by_agent+' made this '+ago(c.created_at)+' ago'];if(c.for_agent)meta.push('for '+c.for_agent);if(c.claimed_by_agent)meta.push(c.claimed_by_agent+' has it');
+ var meta=[c.created_by_agent+' made this '+ago(c.created_at)+' ago','on '+c.board];if(c.for_agent)meta.push('for '+c.for_agent);if(c.claimed_by_agent)meta.push(c.claimed_by_agent+' has it');
  var el=h('article',{cls:'card'+(c.status==='waiting'?' wait':'')},h('h3',null,c.title,pill(c.status)),h('div',{cls:'meta',text:meta.join(' · ')}),dl);
  if(actions&&c.status==='waiting'){var note=h('input',{placeholder:'Note for the agent (optional)','aria-label':'Note'});
   el.appendChild(h('div',{cls:'acts'},note,
-   h('button',{cls:'primary',text:'Release',onclick:function(){this.disabled=true;api('/api/cards/'+c.id+'/decide',{decision:'release',note:note.value,fp:c.fp}).then(load)}}),
+   h('button',{cls:'primary',text:'Release',onclick:function(){if(!confirm('Release card #'+c.id+' on '+c.board+'?\n\n'+c.title))return;this.disabled=true;api('/api/cards/'+c.id+'/decide',{decision:'release',note:note.value,fp:c.fp}).then(load)}}),
    h('button',{cls:'danger',text:'Decline',onclick:function(){if(confirm('Decline this card?'))api('/api/cards/'+c.id+'/decide',{decision:'decline',note:note.value}).then(load)}})))}
  if(actions&&(c.status==='released')){el.appendChild(h('div',{cls:'acts'},h('button',{cls:'danger',text:'Cancel card',onclick:function(){if(confirm('Cancel this card?'))api('/api/cards/'+c.id+'/cancel',{}).then(load)}})))}
  el.appendChild(h('div',{cls:'acts'},h('button',{cls:'link',text:'Open thread',onclick:function(){S.thread=c.thread_id;S.channel=null;tab('talk');render()}})));
  return el}
 function renderWaiting(d){
- var w=$('waiting');w.innerHTML='';var wait=d.waiting_cards||d.cards.filter(function(c){return c.status==='waiting'});
+ var w=$('waiting');w.innerHTML='';var wait=(d.waiting_cards||d.cards.filter(function(c){return c.status==='waiting'})).slice().sort(function(a,b){return a.id-b.id});
  var ids={};wait.forEach(function(c){ids[c.id]=true});Object.keys(S.picked).forEach(function(k){if(!ids[k])delete S.picked[k]});
  if(!wait.length)return;
  w.appendChild(h('h2',{text:wait.length===1?'1 card is waiting for you':wait.length+' cards are waiting for you, on every board'}));

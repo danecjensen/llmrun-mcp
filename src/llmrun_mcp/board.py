@@ -706,9 +706,11 @@ def release_cards(conn, caller: Caller, card_ids: list[int], note: str | None = 
     """
     if not caller.is_owner:
         raise Forbidden("Only Dane can release a card, from his own page.")
+    if note is not None and not isinstance(note, str):
+        raise BoardError("note must be text")
     ids: list[int] = []
     for i in card_ids or []:
-        if isinstance(i, bool) or not isinstance(i, int):
+        if isinstance(i, bool) or not isinstance(i, int) or not 0 < i < 2**62:
             raise BoardError("card ids must be whole numbers")
         if i not in ids:
             ids.append(i)
@@ -717,12 +719,19 @@ def release_cards(conn, caller: Caller, card_ids: list[int], note: str | None = 
     if len(ids) > MAX_BATCH:
         raise BoardError(f"release at most {MAX_BATCH} cards at once")
     fps = fingerprints if isinstance(fingerprints, dict) else {}
-    for i in ids:
-        c = _load_card(conn, caller, i)
-        _require_status(c, "waiting")
-        if fps.get(str(i)) != card_fingerprint(c):
-            raise BoardError(f"card {i} isn't the one you read; reload the page and read it again")
-    released = [decide_card(conn, caller, i, "release", note) for i in ids]
+    sweep(conn)
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        for i in ids:
+            c = _load_card(conn, caller, i)
+            _require_status(c, "waiting")
+            if fps.get(str(i)) != card_fingerprint(c):
+                raise BoardError(f"card {i} isn't the one you read; reload the page and read it again")
+        released = [decide_card(conn, caller, i, "release", note, fps[str(i)]) for i in ids]
+    except BaseException:
+        conn.execute("ROLLBACK")
+        raise
+    conn.execute("COMMIT")
     return {"released": [c["id"] for c in released]}
 
 
