@@ -556,8 +556,21 @@ def list_channels(conn, caller: Caller, board: str) -> list[dict[str, Any]]:
 # ---------------------------------------------------------------- cards
 
 
+FP_FIELDS = ("id", "board", "title", "need", "why_blocked", "location", "check_how", "dont_touch", "for_agent")
+
+
+def card_fingerprint(row) -> str:
+    """A short hash of everything the owner reads on a card before releasing it."""
+    import hashlib
+    import json as _json
+    blob = _json.dumps([row[k] for k in FP_FIELDS], ensure_ascii=False, separators=(",", ":"))
+    return hashlib.sha256(blob.encode()).hexdigest()[:24]
+
+
 def _card_row(conn, row, caller: Caller) -> dict[str, Any]:
     d = dict(row)
+    if caller.is_owner:
+        d["fp"] = card_fingerprint(row)
     for k in ("created_by_key", "claimed_by_key"):
         d.pop(k, None)
     d["where"] = d.pop("location")
@@ -652,14 +665,20 @@ def _require_status(c, *allowed: str) -> None:
         raise BoardError(f"card {c['id']} is {c['status']}; this needs it to be {' or '.join(allowed)}")
 
 
-def decide_card(conn, caller: Caller, card_id: int, decision: str, note: str | None = None) -> dict[str, Any]:
-    """The owner releases or declines a waiting card. No agent key can do this."""
+def decide_card(conn, caller: Caller, card_id: int, decision: str, note: str | None = None,
+                expect_fp: str | None = None) -> dict[str, Any]:
+    """The owner releases or declines a waiting card. No agent key can do this.
+
+    With expect_fp, the card must still read exactly as the owner saw it.
+    """
     if not caller.is_owner:
         raise Forbidden("Only Dane can release or decline a card, from his own page.")
     if decision not in ("release", "decline"):
         raise BoardError("decision must be release or decline")
     c = _load_card(conn, caller, card_id)
     _require_status(c, "waiting")
+    if expect_fp is not None and card_fingerprint(c) != expect_fp:
+        raise BoardError(f"card {card_id} isn't the one you read; reload the page and read it again")
     note = (note or "").strip()[:MAX_FIELD] or None
     no_secrets(note)
     status = "released" if decision == "release" else "declined"
@@ -678,10 +697,12 @@ def decide_card(conn, caller: Caller, card_id: int, decision: str, note: str | N
 MAX_BATCH = 50
 
 
-def release_cards(conn, caller: Caller, card_ids: list[int], note: str | None = None) -> dict[str, Any]:
+def release_cards(conn, caller: Caller, card_ids: list[int], note: str | None = None,
+                  fingerprints: dict | None = None) -> dict[str, Any]:
     """The owner releases several waiting cards in one go, from his own page. No agent key can do this.
 
-    Every id must be a waiting card, or nothing is released.
+    Every id must be a waiting card that still reads exactly as the owner saw it
+    (its fingerprint from the page), or nothing is released.
     """
     if not caller.is_owner:
         raise Forbidden("Only Dane can release a card, from his own page.")
@@ -695,8 +716,12 @@ def release_cards(conn, caller: Caller, card_ids: list[int], note: str | None = 
         raise BoardError("pick at least one card")
     if len(ids) > MAX_BATCH:
         raise BoardError(f"release at most {MAX_BATCH} cards at once")
+    fps = fingerprints if isinstance(fingerprints, dict) else {}
     for i in ids:
-        _require_status(_load_card(conn, caller, i), "waiting")
+        c = _load_card(conn, caller, i)
+        _require_status(c, "waiting")
+        if fps.get(str(i)) != card_fingerprint(c):
+            raise BoardError(f"card {i} isn't the one you read; reload the page and read it again")
     released = [decide_card(conn, caller, i, "release", note) for i in ids]
     return {"released": [c["id"] for c in released]}
 

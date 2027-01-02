@@ -199,8 +199,12 @@ def create_owner_app(conn: sqlite3.Connection, owner_email: str | None, limiter:
         if err:
             return err
         d = await _json(request)
+        decision = str(d.get("decision") or "")
+        fp = d.get("fp")
+        if decision == "release" and not isinstance(fp, str):
+            return _secure(JSONResponse({"ok": False, "error": "reload the page and read the card again"}, status_code=400))
         return _ok(board.decide_card, conn, Caller.owner(), int(request.path_params["card_id"]),
-                   str(d.get("decision") or ""), d.get("note"))
+                   decision, d.get("note"), fp if isinstance(fp, str) else None)
 
     async def release_many(request: Request) -> Response:
         _, err = await guarded(request, post=True)
@@ -208,7 +212,9 @@ def create_owner_app(conn: sqlite3.Connection, owner_email: str | None, limiter:
             return err
         d = await _json(request)
         ids = d.get("ids")
-        return _ok(board.release_cards, conn, Caller.owner(), ids if isinstance(ids, list) else [], d.get("note"))
+        fps = d.get("fps")
+        return _ok(board.release_cards, conn, Caller.owner(), ids if isinstance(ids, list) else [], d.get("note"),
+                   fps if isinstance(fps, dict) else {})
 
     async def cancel(request: Request) -> Response:
         _, err = await guarded(request, post=True)
@@ -438,8 +444,8 @@ APP_JS = r"""
 (function(){
 'use strict';
 var S={board:localStorage.getItem('board')||'main',channel:null,thread:null,tab:'talk',csrf:'',data:null,busy:false,picked:{},fromLink:[]};
-// A link like /#cards=4,5 only ticks those boxes and scrolls to them. Nothing is released until Dane presses the button.
-(function(){var m=/^#cards?=([0-9,]+)$/.exec(location.hash||'');if(m){m[1].split(',').forEach(function(x){var n=parseInt(x,10);if(n>0){S.picked[n]=true;S.fromLink.push(n)}})}})();
+// A link like /#cards=4,5 only highlights those cards and scrolls to them. It ticks nothing and releases nothing.
+(function(){var m=/^#cards?=([0-9,]{1,200})$/.exec(location.hash||'');if(m){m[1].split(',').forEach(function(x){var n=parseInt(x,10);if(n>0&&S.fromLink.indexOf(n)<0)S.fromLink.push(n)})}})();
 function $(id){return document.getElementById(id)}
 function h(tag,attrs){var e=document.createElement(tag);attrs=attrs||{};for(var k in attrs){var v=attrs[k];if(v==null||v===false)continue;
  if(k==='text')e.textContent=v;else if(k==='cls')e.className=v;else if(k.slice(0,2)==='on')e.addEventListener(k.slice(2),v);else e.setAttribute(k,v===true?'':v)}
@@ -457,7 +463,7 @@ function cardEl(c,actions){
  var el=h('article',{cls:'card'+(c.status==='waiting'?' wait':'')},h('h3',null,c.title,pill(c.status)),h('div',{cls:'meta',text:meta.join(' · ')}),dl);
  if(actions&&c.status==='waiting'){var note=h('input',{placeholder:'Note for the agent (optional)','aria-label':'Note'});
   el.appendChild(h('div',{cls:'acts'},note,
-   h('button',{cls:'primary',text:'Release',onclick:function(){this.disabled=true;api('/api/cards/'+c.id+'/decide',{decision:'release',note:note.value}).then(load)}}),
+   h('button',{cls:'primary',text:'Release',onclick:function(){this.disabled=true;api('/api/cards/'+c.id+'/decide',{decision:'release',note:note.value,fp:c.fp}).then(load)}}),
    h('button',{cls:'danger',text:'Decline',onclick:function(){if(confirm('Decline this card?'))api('/api/cards/'+c.id+'/decide',{decision:'decline',note:note.value}).then(load)}})))}
  if(actions&&(c.status==='released')){el.appendChild(h('div',{cls:'acts'},h('button',{cls:'danger',text:'Cancel card',onclick:function(){if(confirm('Cancel this card?'))api('/api/cards/'+c.id+'/cancel',{}).then(load)}})))}
  el.appendChild(h('div',{cls:'acts'},h('button',{cls:'link',text:'Open thread',onclick:function(){S.thread=c.thread_id;S.channel=null;tab('talk');render()}})));
@@ -467,17 +473,19 @@ function renderWaiting(d){
  var ids={};wait.forEach(function(c){ids[c.id]=true});Object.keys(S.picked).forEach(function(k){if(!ids[k])delete S.picked[k]});
  if(!wait.length)return;
  w.appendChild(h('h2',{text:wait.length===1?'1 card is waiting for you':wait.length+' cards are waiting for you, on every board'}));
- var shown=S.fromLink.filter(function(n){return ids[n]});
- if(shown.length)w.appendChild(h('p',{cls:'meta',text:'Your link ticked card '+shown.map(function(n){return '#'+n}).join(', ')+'. Read each one before you release it.'}));
+ var shown=S.fromLink.filter(function(n){return ids[n]});var gone=S.fromLink.filter(function(n){return !ids[n]});
+ if(shown.length)w.appendChild(h('p',{cls:'meta',text:'Your link points at card '+shown.map(function(n){return '#'+n}).join(', ')+', outlined below. Read each one, then tick it yourself.'}));
+ if(gone.length)w.appendChild(h('p',{cls:'meta',text:'Card '+gone.map(function(n){return '#'+n}).join(', ')+' from your link is not waiting for you now, so there is nothing to release.'}));
  wait.forEach(function(c){var el=cardEl(c,true);el.id='card-'+c.id;if(S.fromLink.indexOf(c.id)>=0)el.className+=' hl';
   var box=h('input',{type:'checkbox','aria-label':'Pick card #'+c.id+' to release',onchange:function(){if(this.checked)S.picked[c.id]=true;else delete S.picked[c.id];bar()}});box.checked=!!S.picked[c.id];
   el.insertBefore(h('label',{cls:'pick'},box,'Pick to release'),el.querySelector('.acts'));w.appendChild(el)});
  var btn=h('button',{cls:'primary',id:'release-picked',onclick:function(){var list=wait.filter(function(c){return S.picked[c.id]});if(!list.length)return;
    if(!confirm('Release these '+list.length+' cards?\n\n'+list.map(function(c){return '#'+c.id+' '+c.title}).join('\n')))return;
-   this.disabled=true;api('/api/cards/release',{ids:list.map(function(c){return c.id})}).then(function(j){if(j.ok){S.picked={};S.fromLink=[];if(location.hash)history.replaceState(null,'',location.pathname)}load()})}});
+   var fps={};list.forEach(function(c){fps[String(c.id)]=c.fp});S.sending=true;this.disabled=true;
+   api('/api/cards/release',{ids:list.map(function(c){return c.id}),fps:fps}).then(function(j){S.sending=false;if(j.ok){S.picked={};S.fromLink=[];if(location.hash)history.replaceState(null,'',location.pathname)}load()},function(){S.sending=false;load()})}});
  var all=h('button',{text:'Pick all',onclick:function(){wait.forEach(function(c){S.picked[c.id]=true});renderWaiting(d)}});
  w.appendChild(h('div',{cls:'batch'},h('span',{cls:'meta',text:'Only cards you pick and release here go to agents.'}),btn,all));
- function bar(){var n=wait.filter(function(c){return S.picked[c.id]}).length;btn.disabled=!n;btn.textContent=n?'Release the '+n+' picked card'+(n===1?'':'s'):'Pick cards to release'}
+ function bar(){var n=wait.filter(function(c){return S.picked[c.id]}).length;btn.disabled=!n||!!S.sending;btn.textContent=n?'Release the '+n+' picked card'+(n===1?'':'s'):'Pick cards to release'}
  bar();
  if(shown.length&&!S.scrolled){S.scrolled=true;var first=$('card-'+shown[0]);if(first)first.scrollIntoView({block:'start'})}
 }
