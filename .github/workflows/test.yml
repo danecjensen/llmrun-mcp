@@ -1,0 +1,35 @@
+name: tests
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@v6
+      - name: Install from the lockfile
+        run: uv sync --locked
+      - name: Test suite
+        run: uv run pytest -q
+      - name: Owner page in headless Chrome (made-up cards)
+        env:
+          SHOTS: ${{ runner.temp }}/owner-page-shots
+        run: uv run python tests/browser/owner_page_check.py
+      - name: Keep the screenshots
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: owner-page-screenshots
+          path: ${{ runner.temp }}/owner-page-shots
+          if-no-files-found: warn
+          retention-days: 7
