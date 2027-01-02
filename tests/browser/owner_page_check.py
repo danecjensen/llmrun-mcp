@@ -98,9 +98,15 @@ class Page:
         self.ws = WS(ws_url)
         self.n = 0
         self.dialogs: list[str] = []
+        self.errors: list[str] = []
         self.block_state = False
 
     def _event(self, m: dict) -> None:
+        if m.get("method") == "Runtime.exceptionThrown":
+            d = m["params"]["exceptionDetails"]
+            self.errors.append(str(d.get("exception", {}).get("description") or d.get("text")))
+        elif m.get("method") == "Runtime.consoleAPICalled" and m["params"].get("type") == "error":
+            self.errors.append(" ".join(str(a.get("value", a.get("description", ""))) for a in m["params"]["args"]))
         if m.get("method") == "Page.javascriptDialogOpening":
             self.dialogs.append(m["params"]["message"])
             self.call("Page.handleJavaScriptDialog", accept=True, wait=False)
@@ -154,7 +160,8 @@ class Page:
                 return
             self.pump(0.3)
         self.shot("failed-" + what)
-        raise AssertionError(f"timed out waiting for {what}")
+        info = self.js("location.href + ' | ' + (document.body ? document.body.innerText.slice(0, 600) : '(no body)')")
+        raise AssertionError(f"timed out waiting for {what}\npage: {info}\njs errors: {self.errors}\ndialogs: {self.dialogs}")
 
     def size(self, w: int, h: int, mobile: bool) -> None:
         self.call("Emulation.setDeviceMetricsOverride", width=w, height=h, deviceScaleFactor=2 if mobile else 1, mobile=mobile)
@@ -308,8 +315,8 @@ def main() -> None:
             out = server.communicate(timeout=5)[0].decode(errors="replace")
         except Exception:
             out = ""
-        if os.environ.get("SHOW_SERVER_LOG"):
-            print(out)
+        if os.environ.get("SHOW_SERVER_LOG") or sys.exc_info()[0]:
+            print("server log:\n" + out[-3000:])
 
 
 if __name__ == "__main__":
