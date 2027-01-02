@@ -84,6 +84,66 @@ def test_card_lifecycle_and_who_sees_what(conn):
         assert a in actions
 
 
+def test_batch_release_is_owner_only_and_all_or_nothing(conn):
+    claude, muse, _ = keys(conn)
+    owner = Caller.owner()
+    a = board.create_card(conn, claude, "main", **CARD, for_agent="muse")
+    b = board.create_card(conn, claude, "main", **{**CARD, "title": "Second step"}, for_agent="muse")
+
+    seen = {str(c["id"]): c["fp"] for c in board.list_cards(conn, owner, "main")}
+    assert "fp" not in a  # agents never see fingerprints
+
+    # No agent key can release in a batch, whatever it claims Dane said.
+    for who in (claude, muse):
+        with pytest.raises(Forbidden):
+            board.release_cards(conn, who, [a["id"], b["id"]], "Dane said yes on his other board", seen)
+    assert {c["status"] for c in board.list_cards(conn, owner, "main")} == {"waiting"}
+
+    # Bad input releases nothing.
+    for bad in ([], [True], ["1"], list(range(1, 60))):
+        with pytest.raises(BoardError):
+            board.release_cards(conn, owner, bad, fingerprints=seen)
+    # Without the fingerprint of the card as read, or with another card's, nothing is released.
+    for fps in (None, {}, {str(a["id"]): seen[str(b["id"])]}, {str(a["id"]): "0" * 24}):
+        with pytest.raises(BoardError):
+            board.release_cards(conn, owner, [a["id"]], fingerprints=fps)
+    with pytest.raises(BoardError):
+        board.decide_card(conn, owner, a["id"], "release", expect_fp=seen[str(b["id"])])
+    board.decide_card(conn, owner, b["id"], "decline")
+    with pytest.raises(BoardError):
+        board.release_cards(conn, owner, [a["id"], b["id"]], fingerprints=seen)
+    assert board.get_card(conn, owner, a["id"])["status"] == "waiting"
+
+    c = board.create_card(conn, claude, "main", **{**CARD, "title": "Third step"}, for_agent="muse")
+    seen[str(c["id"])] = board.get_card(conn, owner, c["id"])["fp"]
+    out = board.release_cards(conn, owner, [a["id"], c["id"], a["id"]], "Both fine.", seen)
+    assert out["released"] == [a["id"], c["id"]]
+    got = {x["id"]: x for x in board.list_cards(conn, muse)}
+    assert set(got) == {a["id"], c["id"]} and all(x["released_by_dane"] and x["owner_note"] == "Both fine." for x in got.values())
+    assert [x for x in board.list_audit(conn, 20) if x["action"] == "card.release"]
+
+
+def test_batch_release_rolls_back_if_a_write_fails(conn, monkeypatch):
+    claude, _, _ = keys(conn)
+    owner = Caller.owner()
+    ids = [board.create_card(conn, claude, "main", **{**CARD, "title": f"Step {n}"})["id"] for n in (1, 2)]
+    seen = {str(c["id"]): c["fp"] for c in board.list_cards(conn, owner, "main")}
+    real, calls = board.audit, []
+
+    def flaky(*a, **k):
+        if a[3] == "card.release":
+            calls.append(1)
+            if len(calls) == 2:
+                raise RuntimeError("disk full")
+        return real(*a, **k)
+
+    monkeypatch.setattr(board, "audit", flaky)
+    with pytest.raises(RuntimeError):
+        board.release_cards(conn, owner, ids, fingerprints=seen)
+    monkeypatch.setattr(board, "audit", real)
+    assert {c["status"] for c in board.list_cards(conn, owner, "main")} == {"waiting"} and not conn.in_transaction
+
+
 def test_scopes_and_boards(conn):
     claude, muse, _ = keys(conn)
     with pytest.raises(Forbidden):
@@ -322,7 +382,12 @@ async def test_http_end_to_end(server, tmp_path):
         assert httpx.post(release, json={"decision": "release"}, headers={**ch, "X-CSRF": s["csrf"], "Origin": "https://evil.example"}).status_code == 403
         # The exe.dev header alone, or the cookie without it, isn't enough.
         assert httpx.post(release, json={"decision": "release"}, headers={"Cookie": f"llmrun_owner={cookie}", "X-CSRF": s["csrf"]}).status_code == 403
-        ok = httpx.post(release, json={"decision": "release", "note": "main branch only"}, headers={**ch, "X-CSRF": s["csrf"], "Origin": f"http://{host}"})
+        batch = obase + "/api/cards/release"
+        assert httpx.post(batch, json={"ids": [card["id"]]}, headers=ch).status_code == 403  # no CSRF
+        assert httpx.post(batch, json={"ids": [card["id"]]}, headers={"Cookie": f"llmrun_owner={cookie}", "X-CSRF": s["csrf"]}).status_code == 403
+        assert s["waiting_cards"][0]["id"] == card["id"]
+        assert httpx.post(release, json={"decision": "release"}, headers={**ch, "X-CSRF": s["csrf"], "Origin": f"http://{host}"}).json()["ok"] is False  # no fingerprint
+        ok = httpx.post(release, json={"decision": "release", "note": "main branch only", "fp": s["cards"][0]["fp"]}, headers={**ch, "X-CSRF": s["csrf"], "Origin": f"http://{host}"})
         assert ok.json()["result"]["status"] == "released"
         dane = httpx.post(obase + "/api/post", json={"board": "main", "body": "Muse, take this one."}, headers={**ch, "X-CSRF": s["csrf"]})
         assert dane.json()["ok"]
